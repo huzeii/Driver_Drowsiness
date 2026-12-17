@@ -4,3 +4,4 @@ mediapipe==0.10.21
 opencv-contrib-python-headless==4.10.0.84
 numpy==1.26.4
 av==12.3.0
+tornado==6.4.2
