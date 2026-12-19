@@ -2,7 +2,12 @@
 import cv2
 import time
 import math
-import winsound
+import platform
+
+if platform.system() == "Windows":
+    import winsound
+else:
+    winsound = None
 import threading
 from collections import deque
 from datetime import datetime
@@ -67,9 +72,11 @@ def play_alarm():
     def beep():
 
         try:
-            winsound.Beep(1500, 450)
+        if winsound:
+    winsound.Beep(1000, 500)
             time.sleep(0.08)
-            winsound.Beep(1200, 450)
+      if winsound:
+    winsound.Beep(1000, 500)
 
         except RuntimeError:
             pass
