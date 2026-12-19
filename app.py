@@ -1,30 +1,31 @@
-
 import cv2
 import time
 import math
-import platform
-
-if platform.system() == "Windows":
-    import winsound
-else:
-    winsound = None
 import threading
-from collections import deque
-from datetime import datetime
-
+import streamlit as st
 import mediapipe as mp
 import numpy as np
+
+from collections import deque
+from datetime import datetime
+from pathlib import Path
+
+from streamlit_webrtc import (
+    webrtc_streamer,
+    VideoProcessorBase,
+    WebRtcMode
+)
 
 from mediapipe.tasks import python
 from mediapipe.tasks.python import vision
 
 
-# =====================================
-# DRIVER MONITOR 3.1
-# PREMIUM AUTOMOTIVE DASHBOARD
-# =====================================
+# ==========================================
+# DRIVER MONITOR 3.1 - STREAMLIT EDITION
+# Linux / Streamlit Cloud compatible
+# ==========================================
 
-MODEL_PATH = "face_landmarker.task"
+MODEL_PATH = Path(__file__).parent / "face_landmarker.task"
 
 EAR_THRESHOLD = 0.21
 EYE_CLOSED_SECONDS = 1.5
@@ -41,222 +42,92 @@ LEFT_EYE = [362, 385, 387, 263, 373, 380]
 RIGHT_EYE = [33, 160, 158, 133, 153, 144]
 
 
-# =====================================
-# HELPER FUNCTIONS
-# =====================================
-
 def distance(a, b):
-    return math.hypot(
-        a[0] - b[0],
-        a[1] - b[1]
-    )
+    return math.hypot(a[0] - b[0], a[1] - b[1])
 
 
 def calculate_ear(points, ids):
-
     p = [points[i] for i in ids]
-
     horizontal = distance(p[0], p[3])
-
     if horizontal == 0:
         return 0
-
     return (
         distance(p[1], p[5]) +
         distance(p[2], p[4])
     ) / (2 * horizontal)
 
 
-def play_alarm():
+class DriverMonitor(VideoProcessorBase):
+    def __init__(self):
+        self.lock = threading.Lock()
 
-    def beep():
+        self.eye_start = None
+        self.yawn_start = None
+        self.nod_start = None
+        self.last_alarm = 0
 
-        try:
-        if winsound:
-    winsound.Beep(1000, 500)
-            time.sleep(0.08)
-      if winsound:
-    winsound.Beep(1000, 500)
+        self.start_time = time.time()
+        self.alert_count = 0
 
-        except RuntimeError:
-            pass
+        self.neutral_nose = None
+        self.nose_history = deque(maxlen=20)
+        self.alerts = deque(maxlen=5)
 
-    threading.Thread(
-        target=beep,
-        daemon=True
-    ).start()
+        self.timestamp_ms = 0
+        self.monotonic_start = time.monotonic()
 
+        self.status = "WAITING"
+        self.eye_value = None
+        self.mouth_value = None
+        self.head_value = None
 
-def draw_text(
-    frame,
-    text,
-    position,
-    scale=0.6,
-    color=(230, 230, 230),
-    thickness=1
-):
+        self.frames_processed = 0
+        self.last_frame_time = None
 
-    cv2.putText(
-        frame,
-        text,
-        position,
-        cv2.FONT_HERSHEY_SIMPLEX,
-        scale,
-        color,
-        thickness,
-        cv2.LINE_AA
-    )
+        self.eye_status = "NORMAL"
+        self.mouth_status = "NORMAL"
+        self.head_status = "NORMAL"
 
+        if not MODEL_PATH.exists():
+            raise FileNotFoundError(
+                "face_landmarker.task is missing. "
+                "Upload it to the same GitHub folder as app.py."
+            )
 
-def draw_card(
-    frame,
-    x1,
-    y1,
-    x2,
-    y2,
-    title,
-    value,
-    status,
-    color
-):
-
-    cv2.rectangle(
-        frame,
-        (x1, y1),
-        (x2, y2),
-        (28, 32, 42),
-        -1
-    )
-
-    cv2.rectangle(
-        frame,
-        (x1, y1),
-        (x2, y1 + 4),
-        color,
-        -1
-    )
-
-    draw_text(
-        frame,
-        title,
-        (x1 + 15, y1 + 30),
-        0.48,
-        (170, 180, 195)
-    )
-
-    draw_text(
-        frame,
-        value,
-        (x1 + 15, y1 + 70),
-        0.9,
-        (255, 255, 255)
-    )
-
-    draw_text(
-        frame,
-        status,
-        (x1 + 15, y2 - 18),
-        0.42,
-        color
-    )
-
-
-# =====================================
-# MAIN PROGRAM
-# =====================================
-
-def main():
-
-    base = python.BaseOptions(
-        model_asset_path=MODEL_PATH
-    )
-
-    options = vision.FaceLandmarkerOptions(
-        base_options=base,
-        running_mode=vision.RunningMode.VIDEO,
-        num_faces=1
-    )
-
-    detector = vision.FaceLandmarker.create_from_options(
-        options
-    )
-
-    camera = cv2.VideoCapture(0, cv2.CAP_DSHOW)
-
-    if not camera.isOpened():
-        camera = cv2.VideoCapture(0)
-
-    if not camera.isOpened():
-
-        print("Camera not detected.")
-
-        detector.close()
-
-        return
-
-    # Timers
-
-    eye_start = None
-    yawn_start = None
-    nod_start = None
-
-    last_alarm = 0
-
-    start_time = time.time()
-
-    # Head calibration
-
-    neutral_nose = None
-
-    nose_history = deque(maxlen=20)
-
-    # Alert history
-
-    alerts = deque(maxlen=5)
-
-    alert_count = 0
-
-    timestamp_ms = 0
-
-    print("DRIVER MONITOR 3.1 STARTED")
-
-    print("Press Q to quit.")
-
-    # =================================
-    # VIDEO LOOP
-    # =================================
-
-    while True:
-
-        success, frame = camera.read()
-
-        if not success:
-            break
-
-        frame = cv2.flip(frame, 1)
-
-        height, width = frame.shape[:2]
-
-        rgb = cv2.cvtColor(
-            frame,
-            cv2.COLOR_BGR2RGB
+        base = python.BaseOptions(model_asset_path=str(MODEL_PATH))
+        options = vision.FaceLandmarkerOptions(
+            base_options=base,
+            running_mode=vision.RunningMode.VIDEO,
+            num_faces=1,
+            min_face_detection_confidence=0.5,
+            min_face_presence_confidence=0.5,
+            min_tracking_confidence=0.5
         )
+        self.detector = vision.FaceLandmarker.create_from_options(options)
 
+    def recv(self, frame):
+        image = frame.to_ndarray(format="bgr24")
+        image = cv2.flip(image, 1)
+
+        height, width = image.shape[:2]
+        rgb = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
         mp_image = mp.Image(
             image_format=mp.ImageFormat.SRGB,
             data=rgb
         )
 
-        timestamp_ms += 33
-
-        result = detector.detect_for_video(
-            mp_image,
-            timestamp_ms
+        self.timestamp_ms = max(
+            self.timestamp_ms + 1,
+            int((time.monotonic() - self.monotonic_start) * 1000)
         )
 
-        status = "ACTIVE"
+        result = self.detector.detect_for_video(
+            mp_image,
+            self.timestamp_ms
+        )
 
-        status_color = (70, 190, 100)
+        now = time.time()
+        status = "ACTIVE"
 
         eye_value = None
         mouth_value = None
@@ -265,469 +136,271 @@ def main():
         eye_status = "NORMAL"
         mouth_status = "NORMAL"
         head_status = "NORMAL"
-
         alert = None
 
-        now = time.time()
-
-        # =================================
-        # FACE DETECTION
-        # =================================
-
         if result.face_landmarks:
-
             face = result.face_landmarks[0]
 
             points = [
-                (
-                    int(p.x * width),
-                    int(p.y * height)
-                )
+                (int(p.x * width), int(p.y * height))
                 for p in face
             ]
 
-            # EYE DETECTION
-
-            left_ear = calculate_ear(
-                points,
-                LEFT_EYE
-            )
-
-            right_ear = calculate_ear(
-                points,
-                RIGHT_EYE
-            )
-
-            eye_value = (
-                left_ear + right_ear
-            ) / 2
-
-            # MOUTH DETECTION
+            left_ear = calculate_ear(points, LEFT_EYE)
+            right_ear = calculate_ear(points, RIGHT_EYE)
+            eye_value = (left_ear + right_ear) / 2
 
             mouth_value = (
                 distance(points[13], points[14]) /
-                max(
-                    1,
-                    distance(points[78], points[308])
-                )
+                max(1, distance(points[78], points[308]))
             )
-
-            # HEAD DETECTION
 
             nose_ratio = (
                 face[1].y -
-                (
-                    face[33].y +
-                    face[263].y
-                ) / 2
+                (face[33].y + face[263].y) / 2
             )
+            self.nose_history.append(nose_ratio)
 
-            nose_history.append(nose_ratio)
+            if self.neutral_nose is None and len(self.nose_history) == 20:
+                self.neutral_nose = float(np.median(self.nose_history))
 
-            if (
-                neutral_nose is None
-                and len(nose_history) == 20
-            ):
+            if self.neutral_nose is not None:
+                head_value = (nose_ratio - self.neutral_nose) * 500
 
-                neutral_nose = float(
-                    np.median(nose_history)
-                )
+            for idx in LEFT_EYE + RIGHT_EYE + [13, 14, 78, 308]:
+                cv2.circle(image, points[idx], 2, (0, 220, 255), -1)
 
-            if neutral_nose is not None:
-
-                head_value = (
-                    nose_ratio - neutral_nose
-                ) * 500
-
-            # DRAW LANDMARKS
-
-            for idx in (
-                LEFT_EYE +
-                RIGHT_EYE +
-                [13, 14, 78, 308]
-            ):
-
-                cv2.circle(
-                    frame,
-                    points[idx],
-                    2,
-                    (0, 220, 255),
-                    -1
-                )
-
-            # =================================
-            # EYE MONITORING
-            # =================================
-
+            # Eye closure monitoring
             if eye_value < EAR_THRESHOLD:
-
                 eye_status = "CLOSED"
-
-                if eye_start is None:
-                    eye_start = now
-
-                elif (
-                    now - eye_start
-                    >= EYE_CLOSED_SECONDS
-                ):
-
+                if self.eye_start is None:
+                    self.eye_start = now
+                elif now - self.eye_start >= EYE_CLOSED_SECONDS:
                     alert = "DROWSINESS DETECTED"
-
             else:
+                self.eye_start = None
 
-                eye_start = None
-
-            # =================================
-            # YAWN MONITORING
-            # =================================
-
+            # Yawning monitoring
             if mouth_value > MAR_THRESHOLD:
-
                 mouth_status = "OPEN"
-
-                if yawn_start is None:
-                    yawn_start = now
-
-                elif (
-                    now - yawn_start
-                    >= YAWN_SECONDS
-                ):
-
+                if self.yawn_start is None:
+                    self.yawn_start = now
+                elif now - self.yawn_start >= YAWN_SECONDS:
                     alert = alert or "YAWNING DETECTED"
-
             else:
+                self.yawn_start = None
 
-                yawn_start = None
-
-            # =================================
-            # HEAD MONITORING
-            # =================================
-
-            if (
-                head_value is not None
-                and head_value > NOD_THRESHOLD
-            ):
-
+            # Head nod monitoring
+            if head_value is not None and head_value > NOD_THRESHOLD:
                 head_status = "NODDING"
-
-                if nod_start is None:
-                    nod_start = now
-
-                elif (
-                    now - nod_start
-                    >= NOD_SECONDS
-                ):
-
+                if self.nod_start is None:
+                    self.nod_start = now
+                elif now - self.nod_start >= NOD_SECONDS:
                     alert = alert or "HEAD NOD DETECTED"
-
             else:
-
-                nod_start = None
+                self.nod_start = None
 
         else:
-
             status = "FACE NOT DETECTED"
+            self.eye_start = None
+            self.yawn_start = None
+            self.nod_start = None
 
-            status_color = (0, 165, 255)
-
-            eye_start = None
-            yawn_start = None
-            nod_start = None
-
-        # =================================
-        # ALERT MANAGEMENT
-        # =================================
-
+        # Alert history and cooldown. Audio alerts are handled in the browser UI;
+        # no Windows-only winsound import is used on Streamlit Cloud.
         if alert:
-
             status = alert
-
-            status_color = (40, 40, 240)
-
-            if now - last_alarm >= ALERT_COOLDOWN:
-
-                alerts.appendleft(
-                    datetime.now().strftime("%H:%M:%S")
-                    + "  "
-                    + alert
+            if now - self.last_alarm >= ALERT_COOLDOWN:
+                alert_message = (
+                    datetime.now().strftime("%H:%M:%S") + "  " + alert
                 )
-
-                alert_count += 1
-
-                play_alarm()
-
-                last_alarm = now
-
+                self.alerts.appendleft(alert_message)
+                self.alert_count += 1
+                self.last_alarm = now
         elif result.face_landmarks:
+            status = "CAUTION" if eye_status == "CLOSED" else "ACTIVE"
 
-            if eye_status == "CLOSED":
-                status = "CAUTION"
+        # Camera overlay
+        overlay = image.copy()
+        cv2.rectangle(overlay, (0, 0), (width, 85), (15, 18, 25), -1)
+        image = cv2.addWeighted(overlay, 0.85, image, 0.15, 0)
 
-                status_color = (0, 190, 255)
-
-            else:
-
-                status = "ACTIVE"
-
-                status_color = (70, 190, 100)
-
-        # =================================
-        # PREMIUM DASHBOARD
-        # =================================
-
-        dashboard = np.zeros_like(frame)
-
-        dashboard[:] = (15, 18, 25)
-
-        # Camera feed
-
-        camera_width = int(width * 0.67)
-
-        camera_height = height - 185
-
-        resized = cv2.resize(
-            frame,
-            (camera_width, camera_height)
-        )
-
-        dashboard[
-            75:75 + camera_height,
-            0:camera_width
-        ] = resized
-
-        # HEADER
-
-        draw_text(
-            dashboard,
-            "DRIVER MONITOR",
-            (22, 38),
-            0.85,
-            (255, 255, 255),
-            2
-        )
-
-        draw_text(
-            dashboard,
-            "SYSTEM 3.1",
-            (width - 160, 35),
-            0.48,
-            (0, 210, 255)
-        )
-
-        # STATUS BAR
-
-        cv2.rectangle(
-            dashboard,
-            (camera_width + 12, 75),
-            (width - 12, 145),
-            (28, 32, 42),
-            -1
-        )
-
-        cv2.rectangle(
-            dashboard,
-            (camera_width + 12, 75),
-            (camera_width + 18, 145),
-            status_color,
-            -1
-        )
-
-        draw_text(
-            dashboard,
-            "DRIVER STATUS",
-            (camera_width + 30, 102),
-            0.43,
-            (170, 180, 195)
-        )
-
-        draw_text(
-            dashboard,
-            status,
-            (camera_width + 30, 130),
-            0.55,
-            status_color
-        )
-
-        # MONITORING CARDS
-
-        card_x = camera_width + 12
-
-        card_width = width - card_x - 12
-
-        card_gap = 12
-
-        card_height = 105
-
-        card_y = 160
-
-        draw_card(
-            dashboard,
-            card_x,
-            card_y,
-            width - 12,
-            card_y + card_height,
-            "EYE MONITOR",
-            (
-                f"{eye_value:.2f}"
-                if eye_value is not None
-                else "--"
-            ),
-            eye_status,
-            (
-                (70, 190, 100)
-                if eye_status == "NORMAL"
-                else (0, 190, 255)
-            )
-        )
-
-        card_y += card_height + card_gap
-
-        draw_card(
-            dashboard,
-            card_x,
-            card_y,
-            width - 12,
-            card_y + card_height,
-            "MOUTH MONITOR",
-            (
-                f"{mouth_value:.2f}"
-                if mouth_value is not None
-                else "--"
-            ),
-            mouth_status,
-            (
-                (70, 190, 100)
-                if mouth_status == "NORMAL"
-                else (0, 190, 255)
-            )
-        )
-
-        card_y += card_height + card_gap
-
-        draw_card(
-            dashboard,
-            card_x,
-            card_y,
-            width - 12,
-            card_y + card_height,
-            "HEAD MONITOR",
-            (
-                f"{head_value:.1f}"
-                if head_value is not None
-                else "--"
-            ),
-            head_status,
-            (
-                (70, 190, 100)
-                if head_status == "NORMAL"
-                else (0, 190, 255)
-            )
-        )
-
-        # =================================
-        # SESSION INFORMATION
-        # =================================
-
-        elapsed = int(time.time() - start_time)
-
-        minutes = elapsed // 60
-
-        seconds = elapsed % 60
-
-        cv2.rectangle(
-            dashboard,
-            (0, height - 100),
-            (width, height),
-            (25, 29, 38),
-            -1
-        )
-
-        draw_text(
-            dashboard,
-            "SESSION",
-            (20, height - 65),
-            0.42,
-            (150, 160, 175)
-        )
-
-        draw_text(
-            dashboard,
-            f"{minutes:02d}:{seconds:02d}",
-            (20, height - 30),
-            0.65,
-            (255, 255, 255)
-        )
-
-        draw_text(
-            dashboard,
-            "TOTAL ALERTS",
-            (200, height - 65),
-            0.42,
-            (150, 160, 175)
-        )
-
-        draw_text(
-            dashboard,
-            str(alert_count),
-            (200, height - 30),
-            0.65,
-            (0, 210, 255)
-        )
-
-        # ALERT HISTORY
-
-        draw_text(
-            dashboard,
-            "RECENT ALERTS",
-            (400, height - 65),
-            0.42,
-            (150, 160, 175)
-        )
-
-        if alerts:
-
-            draw_text(
-                dashboard,
-                alerts[0][:48],
-                (400, height - 30),
-                0.40,
-                (255, 255, 255)
-            )
-
+        if "DETECTED" in status:
+            status_color = (40, 40, 240)
+        elif status in ("CAUTION", "FACE NOT DETECTED"):
+            status_color = (0, 190, 255)
         else:
+            status_color = (70, 190, 100)
 
-            draw_text(
-                dashboard,
-                "NO ALERTS",
-                (400, height - 30),
-                0.45,
-                (70, 190, 100)
-            )
-
-        # =================================
-        # DISPLAY
-        # =================================
-
-        cv2.imshow(
-            "DRIVER MONITOR 3.1",
-            dashboard
+        cv2.putText(
+            image, "DRIVER MONITOR  |  SYSTEM 3.1",
+            (15, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.65,
+            (255, 255, 255), 2
+        )
+        cv2.putText(
+            image, status, (15, 65),
+            cv2.FONT_HERSHEY_SIMPLEX, 0.6,
+            status_color, 2
         )
 
-        if cv2.waitKey(1) & 0xFF == ord("q"):
-            break
+        with self.lock:
+            self.status = status
+            self.frames_processed += 1
+            self.last_frame_time = time.time()
+            self.eye_value = eye_value
+            self.mouth_value = mouth_value
+            self.head_value = head_value
+            self.eye_status = eye_status
+            self.mouth_status = mouth_status
+            self.head_status = head_status
 
-    # =================================
-    # CLEANUP
-    # =================================
+        return av_frame(image)
 
-    camera.release()
+    def get_data(self):
+        with self.lock:
+            return {
+                "status": self.status,
+                "frames_processed": self.frames_processed,
+                "last_frame_time": self.last_frame_time,
+                "eye_value": self.eye_value,
+                "mouth_value": self.mouth_value,
+                "head_value": self.head_value,
+                "eye_status": self.eye_status,
+                "mouth_status": self.mouth_status,
+                "head_status": self.head_status,
+                "alert_count": self.alert_count,
+                "alerts": list(self.alerts),
+                "elapsed": int(time.time() - self.start_time)
+            }
 
-    detector.close()
 
-    cv2.destroyAllWindows()
+def av_frame(image):
+    import av
+    return av.VideoFrame.from_ndarray(image, format="bgr24")
 
-    print("DRIVER MONITOR 3.1 CLOSED")
+
+# ==========================================
+# STREAMLIT INTERFACE
+# ==========================================
+
+st.set_page_config(
+    page_title="Driver Monitor 3.1",
+    page_icon="🚘",
+    layout="wide"
+)
+
+st.markdown("""
+<style>
+.stApp {
+    background-color: #0f1219;
+    color: white;
+}
+[data-testid="stMetric"] {
+    background: #1c222d;
+    padding: 15px;
+    border-radius: 12px;
+}
+</style>
+""", unsafe_allow_html=True)
+
+st.title("🚘 DRIVER MONITOR 3.1")
+st.caption("AI-powered driver drowsiness detection system")
+st.divider()
+
+if not MODEL_PATH.exists():
+    st.error(
+        "face_landmarker.task is missing. "
+        "Upload it to the same GitHub folder as app.py."
+    )
+    st.stop()
+
+st.info(
+    "Allow camera access when your browser asks. "
+    "Keep your face visible and well-lit."
+)
+
+ctx = webrtc_streamer(
+    key="driver-monitor",
+    mode=WebRtcMode.SENDRECV,
+    video_processor_factory=DriverMonitor,
+    media_stream_constraints={
+        "video": True,
+        "audio": False
+    },
+    async_processing=True
+)
 
 
-if __name__ == "__main__":
-    main()
+@st.fragment(run_every=1)
+def live_dashboard():
+    if not ctx.state.playing:
+        st.warning("Press START above to begin monitoring.")
+        return
+
+    if ctx.video_processor is None:
+        st.info("Camera started. Waiting for the monitoring processor to initialize...")
+        return
+
+    data = ctx.video_processor.get_data()
+
+    st.divider()
+    st.subheader("LIVE MONITORING")
+    st.caption(f"Camera frames processed: {data['frames_processed']}")
+
+    if data["frames_processed"] == 0:
+        st.warning(
+            "The camera is connected, but no frames have reached the detector yet. "
+            "Wait a few seconds; if this remains at 0, check the app logs."
+        )
+
+    status = data["status"]
+    if "DETECTED" in status:
+        st.error(f"⚠️ {status}")
+    elif status == "CAUTION":
+        st.warning(f"⚠️ {status}")
+    elif status == "FACE NOT DETECTED":
+        st.warning(status)
+    else:
+        st.success(f"● {status}")
+
+    col1, col2, col3, col4 = st.columns(4)
+
+    col1.metric(
+        "Eye EAR",
+        "--" if data["eye_value"] is None else f"{data['eye_value']:.2f}",
+        data["eye_status"]
+    )
+    col2.metric(
+        "Mouth MAR",
+        "--" if data["mouth_value"] is None else f"{data['mouth_value']:.2f}",
+        data["mouth_status"]
+    )
+    col3.metric(
+        "Head Movement",
+        "--" if data["head_value"] is None else f"{data['head_value']:.1f}",
+        data["head_status"]
+    )
+    col4.metric("Total Alerts", data["alert_count"])
+
+    elapsed = data["elapsed"]
+    minutes = elapsed // 60
+    seconds = elapsed % 60
+    st.metric("Session Duration", f"{minutes:02d}:{seconds:02d}")
+
+    st.subheader("🚨 RECENT ALERTS")
+    if data["alerts"]:
+        for alert_item in data["alerts"]:
+            st.warning(alert_item)
+    else:
+        st.success("No alerts recorded.")
+
+
+live_dashboard()
+
+st.divider()
+st.caption("Driver Monitor 3.1 | Streamlit Edition")
+st.caption(
+    "Safety note: This is a student prototype, not certified driver-safety "
+    "equipment. Test only while parked."
+)
+
